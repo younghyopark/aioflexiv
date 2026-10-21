@@ -455,6 +455,9 @@ class MujocoRobotInterface:
         self._mujoco = self._mujoco_backend._mujoco
         self._mujoco_backend.model.opt.timestep = self.mujoco_timestep
         self._disable_builtin_actuators()
+        # The bundled models set gravcomp="1" on every body. step() compensates gravity
+        # itself when enable_gravity_comp is set, as Flexiv does, so turn MuJoCo's off.
+        self._mujoco_backend.model.body_gravcomp[:] = 0.0
         self._joint_limited = np.asarray(
             self._mujoco_backend.model.jnt_limited, dtype=np.uint8
         ).copy()
