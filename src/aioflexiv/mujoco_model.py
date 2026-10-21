@@ -272,6 +272,10 @@ class MujocoModelBackend:
         self.model = mujoco.MjModel.from_xml_path(str(compile_path))
         self.data = mujoco.MjData(self.model)
         self._gravity_data = mujoco.MjData(self.model)
+        # MuJoCo 3.10 changed mj_fullM(m, dst, qM) to mj_fullM(m, d, dst), and 3.11 removed
+        # MjData.qM.
+        major, minor = (int(part) for part in mujoco.__version__.split(".")[:2])
+        self._full_mass_matrix_takes_data = (major, minor) >= (3, 10)
 
         if self.model.nq != 7 or self.model.nv != 7:
             raise ValueError(
@@ -360,7 +364,10 @@ class MujocoModelBackend:
 
     def _mass_matrix(self, data) -> np.ndarray:
         mm = np.zeros((self.model.nv, self.model.nv))
-        self._mujoco.mj_fullM(self.model, mm, data.qM)
+        if self._full_mass_matrix_takes_data:
+            self._mujoco.mj_fullM(self.model, data, mm)
+        else:
+            self._mujoco.mj_fullM(self.model, mm, data.qM)
         return mm
 
     def _gravity(self, qpos: np.ndarray) -> np.ndarray:
