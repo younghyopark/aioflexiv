@@ -105,6 +105,7 @@ if __name__ == "__main__":
 
 ```text
 aioflexiv status [ROBOT_SN] [--network-interface IP] [--events N] [--verbose]
+aioflexiv gravcomp [ROBOT_SN] [--damping KD] [--http-port PORT] [--tool TOOL]
 aioflexiv tool status [ROBOT_SN] [--json]
 aioflexiv tool list [ROBOT_SN] [--json]
 aioflexiv tool load TOOL [ROBOT_SN]
@@ -134,6 +135,26 @@ searching for the specified robot:
 ```bash
 aioflexiv status <ROBOT_SN> --network-interface 192.168.2.10
 ```
+
+### `gravcomp`
+
+Run gravity compensation in the foreground so the robot can be moved by hand.
+The torque loop runs with zero stiffness: Flexiv compensates gravity, including
+the active tool's payload, and `--damping` adds joint velocity damping. Press
+Ctrl+C to stop; the robot then stops and switches to `IDLE`.
+
+```bash
+aioflexiv gravcomp <ROBOT_SN>          # default: zero damping
+aioflexiv gravcomp --damping 2.0       # add velocity damping, in Nm*s/rad
+aioflexiv gravcomp --tool MyGripper    # load a saved tool first
+aioflexiv gravcomp --http-port 8080    # serve GET /qpos while it runs
+aioflexiv gravcomp mujoco              # try it in the MuJoCo simulation
+```
+
+Like `FlexivController` by default, it records `tau_ext` when the loop starts
+and offsets it for the whole run, so keep clear of the robot until it is
+running. `--friction-comp-scale` (default 100) lowers how much joint friction
+Flexiv compensates, which adds natural damping.
 
 ### `tool`
 

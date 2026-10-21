@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
+import signal
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Iterable, Sequence
@@ -241,12 +243,16 @@ def _wait_for_user(prompt: str, *, assume_yes: bool = False) -> None:
     input(f"  {prompt} Press Enter when ready. ")
 
 
-def _print_tool_command_error(exc: Exception, *, status: int = 1) -> int:
-    _section("Tool")
+def _print_command_error(section: str, exc: Exception, *, status: int = 1) -> int:
+    _section(section)
     _line("Status", f"{RED}failed{RST}")
     _line("Error", exc)
     print()
     return status
+
+
+def _print_tool_command_error(exc: Exception, *, status: int = 1) -> int:
+    return _print_command_error("Tool", exc, status=status)
 
 
 def _tool_error_status(exc: Exception) -> int:
@@ -564,6 +570,130 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _float_in_range(low: float, high: float = math.inf):
+    def parse(text: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+        if not (math.isfinite(value) and low <= value <= high):
+            bounds = f"at least {low:g}" if math.isinf(high) else f"from {low:g} to {high:g}"
+            raise argparse.ArgumentTypeError(f"must be {bounds}, got {text}")
+        return value
+
+    return parse
+
+
+def _gravcomp_robot(args: argparse.Namespace):
+    from .robot import FlexivRobotInterface, MujocoRobotInterface, is_mujoco_robot_sn
+
+    if is_mujoco_robot_sn(args.robot_sn):
+        return MujocoRobotInterface()
+    return FlexivRobotInterface(
+        args.robot_sn,
+        tool=args.tool,
+        friction_comp_scale=args.friction_comp_scale,
+        network_interface_whitelist=args.network_interface,
+        verbose=args.verbose,
+    )
+
+
+async def _serve_qpos(
+    controller: Any, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    try:
+        request_line = await reader.readline()
+        while await reader.readline() not in (b"\r\n", b"\n", b""):
+            pass  # skip the headers
+        parts = request_line.split()
+        if len(parts) > 1 and parts[1] == b"/qpos":
+            state = controller.state
+            qpos = None if state is None else [round(float(v), 6) for v in state["qpos"]]
+            status, body = "200 OK", {"qpos": qpos}
+        else:
+            status, body = "404 Not Found", {"error": "not found, try GET /qpos"}
+        payload = json.dumps(body).encode()
+        header = (
+            f"HTTP/1.1 {status}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        writer.write(header.encode() + payload)
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+
+async def _run_gravcomp(controller: Any, *, http_port: int = 0) -> None:
+    """Run the controller's torque loop until SIGINT or SIGTERM, then stop the robot."""
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    signals = (signal.SIGINT, signal.SIGTERM)
+    # Installed before the robot starts, so that Ctrl+C always ends in controller.stop().
+    for sig in signals:
+        loop.add_signal_handler(sig, stop.set)
+    server = None
+    try:
+        if http_port:
+            server = await asyncio.start_server(
+                lambda reader, writer: _serve_qpos(controller, reader, writer),
+                "0.0.0.0",
+                http_port,
+            )
+        task = await controller.start()
+        print(f"\n  {GREEN}Running{RST} {DIM}- move the robot by hand. Ctrl+C stops.{RST}", flush=True)
+        stopped = asyncio.create_task(stop.wait())
+        await asyncio.wait({task, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        stopped.cancel()
+    finally:
+        try:
+            # Raises the torque loop's error if the loop ended on its own.
+            await controller.stop()
+        finally:
+            if server is not None:
+                server.close()
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+
+
+def cmd_gravcomp(args: argparse.Namespace) -> int:
+    from .controller import FlexivController
+
+    try:
+        robot = _gravcomp_robot(args)
+    except Exception as exc:
+        return _print_command_error("Gravity Compensation", exc, status=2)
+
+    controller = FlexivController(robot)
+    controller.kp = 0.0
+    controller.kd = args.damping
+
+    print(f"\n  {BOLD}aioflexiv{RST} {DIM}v{_get_version()}{RST}  {DIM}|{RST}  {robot.robot_sn}")
+    _section("Gravity Compensation")
+    if args.tool:
+        _line("Tool", args.tool)
+    _line("Damping", f"kd = {args.damping:g} Nm*s/rad")
+    _line("Friction comp", f"{args.friction_comp_scale:g}%")
+    if args.http_port:
+        _line("HTTP", f"GET /qpos on port {args.http_port}")
+    print()
+    print("  Keep clear of the robot until it is running.", flush=True)
+
+    try:
+        asyncio.run(_run_gravcomp(controller, http_port=args.http_port))
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except Exception as exc:
+        return _print_command_error("Gravity Compensation", exc)
+
+    print(f"\n  {GREEN}Stopped{RST}\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="aioflexiv command line tools")
     parser.add_argument("--version", action="version", version=f"aioflexiv {_get_version()}")
@@ -599,6 +729,54 @@ def build_parser() -> argparse.ArgumentParser:
     add_connection_options(status)
     status.add_argument("--events", type=int, default=3, help="Number of recent events to show.")
     status.set_defaults(func=cmd_status)
+
+    gravcomp = subparsers.add_parser(
+        "gravcomp",
+        help="Gravity compensation mode (foreground, Ctrl+C to stop)",
+        description=(
+            "Run the torque loop with zero stiffness so the robot can be moved by hand: "
+            "Flexiv compensates gravity and the active tool's payload. Ctrl+C stops the "
+            "robot and switches it to IDLE."
+        ),
+    )
+    gravcomp.add_argument(
+        "robot_sn",
+        nargs="?",
+        help=(
+            "Robot serial number, or 'mujoco' to run the MuJoCo simulation. If omitted, "
+            f"use the latest serial saved in {config_path()}."
+        ),
+    )
+    add_connection_options(gravcomp)
+    gravcomp.add_argument(
+        "--damping",
+        type=_float_in_range(0.0),
+        default=0.0,
+        help="Joint velocity damping (kd) per joint, in Nm*s/rad (default: 0).",
+    )
+    gravcomp.add_argument(
+        "--http-port",
+        type=int,
+        default=0,
+        help="Serve GET /qpos on this port (e.g. 8080).",
+    )
+    gravcomp.add_argument(
+        "--tool",
+        help=(
+            "Load this saved Flexiv tool before starting, so that gravity compensation "
+            "includes its payload. Defaults to the active tool."
+        ),
+    )
+    gravcomp.add_argument(
+        "--friction-comp-scale",
+        type=_float_in_range(0.0, 100.0),
+        default=100.0,
+        help=(
+            "Percentage of joint friction that Flexiv compensates, 0 to 100 (default: 100). "
+            "Lower values add natural damping."
+        ),
+    )
+    gravcomp.set_defaults(func=cmd_gravcomp)
 
     tool = subparsers.add_parser("tool", help="Manage Flexiv robot tool payloads")
     tool_subparsers = tool.add_subparsers(dest="tool_command", required=True)
